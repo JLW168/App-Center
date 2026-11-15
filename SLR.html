@@ -3764,16 +3764,30 @@
                     ));
                 },
 
+                // Collects all configured PAYWAY_CHAT_IDs across one or all branches (from shops/{shopId}.khqrConfig.paywayChatId)
+                getAllowedPaywayChatIdsForShops(shopsList = [], targetShopId = 'All') {
+                    const list = Array.isArray(shopsList) ? shopsList : [];
+                    const rawIds = [];
+                    list.forEach(s => {
+                        if (!s) return;
+                        if (targetShopId && targetShopId !== 'All' && s.id !== targetShopId) return;
+                        const cid = s?.khqrConfig?.paywayChatId;
+                        if (cid && String(cid).trim()) {
+                            rawIds.push(String(cid).trim());
+                        }
+                    });
+                    return this.parseNormalizedChatIdList(rawIds.join(','));
+                },
+
                 // Checks if a single incoming message Chat ID matches a shop's configured Chat ID (or comma-separated list of Chat IDs)
-                doesChatIdMatchFilter(msgChatIdInput, filterChatIdsInput) {
+                // STRICT WHITELISTING: If a filter list is configured, messages with missing/empty Chat IDs or non-matching Chat IDs are strictly rejected!
+                doesChatIdMatchFilter(msgChatIdInput, filterChatIdsInput, strictRequireChatId = true) {
                     const filterList = this.parseNormalizedChatIdList(filterChatIdsInput);
-                    if (filterList.length === 0) return true; // No filter configured -> allow all
+                    if (filterList.length === 0) return true; // No filter configured -> allow
                     const msgList = this.parseNormalizedChatIdList(msgChatIdInput);
-                    if (msgList.length === 0) return true; // Diagnostic/manual broadcast without numeric chat ID
-                    // Only enforce strict numeric rejection if both sides contain numeric Telegram Chat IDs
-                    const hasNumericFilter = filterList.some(id => /^\d+$/.test(id));
-                    const hasNumericMsg = msgList.some(id => /^\d+$/.test(id));
-                    if (!hasNumericFilter || !hasNumericMsg) return true;
+                    if (msgList.length === 0) {
+                        return !strictRequireChatId; // Reject ghost records that have no Chat ID when a whitelist is active
+                    }
                     return msgList.some(mId => filterList.includes(mId));
                 },
 
@@ -4158,6 +4172,11 @@
                         }
                     });
 
+                    // Build global whitelist of all configured branch PayWay Chat IDs when viewing "All Branches"
+                    const globalAllowedChatIdsList = (!shop && Array.isArray(customWindow?.allShops))
+                        ? this.getAllowedPaywayChatIdsForShops(customWindow.allShops, 'All')
+                        : [];
+
                     // Deduplicate strictly by Trx. ID
                     const uniqueByTrx = new Map();
                     (allAbaMessages || []).forEach(entry => {
@@ -4218,23 +4237,29 @@
                     uniqueByTrx.forEach((entry, trxId) => {
                         const p = entry.parsedAba;
                         const linkedOrder = orderByTrxId.get(trxId) || (entry.claimedByOrderId ? (orders || []).find(o => o.id === entry.claimedByOrderId) : null);
+                        const rawMsgChatId = String(entry.chatId || p.chatId || '').trim();
 
-                        // 1. Branch / Multi-Group Isolation Check (Supports comma-separated PAYWAY_CHAT_ID lists per branch)
+                        // 1. Strict Branch / Multi-Group Whitelist Check (Eliminates Ghost Chat IDs!)
                         if (shop) {
                             if (linkedOrder && linkedOrder.shopId && linkedOrder.shopId !== shop.id) return;
 
-                            const rawMsgChatId = String(entry.chatId || p.chatId || '').trim();
-                            if (shopChatIdsList.length > 0 && rawMsgChatId) {
-                                if (!this.doesChatIdMatchFilter(rawMsgChatId, shopChatIdsList)) {
-                                    if (!linkedOrder) return;
+                            if (shopChatIdsList.length > 0) {
+                                // Strictly require the transaction's Chat ID to match this branch's configured paywayChatId
+                                if (!this.doesChatIdMatchFilter(rawMsgChatId, shopChatIdsList, true)) {
+                                    if (!linkedOrder || linkedOrder.shopId !== shop.id) return;
                                 }
-                            } else if (shopChatIdsList.length === 0 && shopMerchant && p.merchantName) {
+                            } else if (shopMerchant && p.merchantName) {
                                 const merchantAliases = shopMerchant.split(',').map(s => s.replace(/[^A-Z0-9]/g, '')).filter(Boolean);
                                 const normMsgMerchant = String(p.merchantName).toUpperCase().replace(/[^A-Z0-9]/g, '');
                                 if (normMsgMerchant && merchantAliases.length > 0) {
                                     const anyAliasMatch = merchantAliases.some(alias => normMsgMerchant.includes(alias) || alias.includes(normMsgMerchant));
                                     if (!anyAliasMatch && !linkedOrder) return;
                                 }
+                            }
+                        } else if (globalAllowedChatIdsList.length > 0) {
+                            // When viewing "All Branches", reject any ghost Chat ID not belonging to ANY configured branch
+                            if (!this.doesChatIdMatchFilter(rawMsgChatId, globalAllowedChatIdsList, true)) {
+                                if (!linkedOrder) return;
                             }
                         }
 
@@ -4454,6 +4479,13 @@
                                 chatsMap.set(msgChatId, { chatId: msgChatId, title: msgChatTitle, type: msg.chat?.type || 'group' });
                             }
 
+                            // STRICT WHITELIST GATE: If filterChatId is provided, ignore updates from any other Telegram group/chat
+                            if (filterChatId && String(filterChatId).trim() !== '') {
+                                if (!this.doesChatIdMatchFilter(msgChatId, filterChatId, true)) {
+                                    continue;
+                                }
+                            }
+
                             const candidates = [
                                 msg.text,
                                 msg.caption,
@@ -4660,7 +4692,7 @@
                                     const entryObj = {
                                         updateId: trxId,
                                         messageId: trxId,
-                                        chatId: String(d.chatId || '').trim() || cleanFilterId,
+                                        chatId: String(d.chatId || '').trim(),
                                         chatTitle: 'Firestore aba_payments',
                                         chatType: 'firestore',
                                         senderName: 'PayWay by ABA',
@@ -4680,20 +4712,19 @@
 
                         const allMessages = Array.from(mergedByTrxId.values()).sort((a, b) => b.date - a.date);
 
-                        // Multi-Group Aware Filter: Supports single Chat ID OR comma-separated list of Chat IDs
-                        // (e.g. "-1003938546235,-1003861176164,-1004452789426,-505836809,-5122424040,-5207801009,-5433742888,-5440582979")
+                        // STRICT WHITELIST FILTER: When filterChatIdsList is configured, never fall back to `allMessages`!
+                        // Falling back to `allMessages` when `filteredMessages` was empty is what caused ghost Chat IDs to appear.
                         const filteredMessages = allMessages.filter(entry => {
-                            if (filterChatIdsList.length === 0 || !entry.chatId) return true;
-                            if (this.doesChatIdMatchFilter(entry.chatId, filterChatIdsList)) return true;
-                            return false;
+                            if (filterChatIdsList.length === 0) return true;
+                            return this.doesChatIdMatchFilter(entry.chatId || entry.parsedAba?.chatId || '', filterChatIdsList, true);
                         });
 
                         return {
                             ok: true,
                             sourceMode: window.SolarisBrowserMTProto?.isConnected ? 'BROWSER_MTPROTO_LIVE' : 'FIRESTORE_AND_BOT',
-                            messages: filteredMessages.length > 0 ? filteredMessages : allMessages,
+                            messages: filterChatIdsList.length > 0 ? filteredMessages : allMessages,
                             strictlyFilteredMessages: filteredMessages,
-                            allAbaMessages: allMessages,
+                            allAbaMessages: filterChatIdsList.length > 0 ? filteredMessages : allMessages,
                             discoveredChats,
                             unfilteredAbaCount: allMessages.length,
                             totalRawUpdates: filteredMessages.length
@@ -4820,8 +4851,15 @@
                 // Attaches a raw update + NewMessage handler that works even without `events/NewMessage` subpath!
                 attachLiveAbaMessageHandler(client, NewMessage) {
                     if (client._solarisHandlerAttached) return;
+                    client._solarisHandlerAttached = true;
                     const processRawText = async (rawText, chatIdStr = '', msgDateSec = null) => {
                         if (!rawText || typeof rawText !== 'string') return;
+                        // Check if an active whitelist of PayWay Chat IDs exists in localStorage / memory
+                        if (this._allowedChatIdsFilter && this._allowedChatIdsFilter.length > 0) {
+                            if (!window.SolarisKHQREngine.doesChatIdMatchFilter(chatIdStr, this._allowedChatIdsFilter, true)) {
+                                return;
+                            }
+                        }
                         const parsed = window.SolarisKHQREngine.parseABAPayWayMessage(rawText);
                         if (parsed && parsed.isValid && parsed.trxId) {
                             const dateMs = msgDateSec ? Number(msgDateSec) * 1000 : Date.now();
@@ -5012,9 +5050,13 @@
                 },
 
                 // Scans recent group messages (e.g. "SLR KHQR Test" and all configured PayWay groups) for any recent ABA PayWay notifications
-                async scanRecentDialogsForAbaMessages() {
+                async scanRecentDialogsForAbaMessages(allowedChatIdsInput = null) {
                     if (!this.client || !this.isConnected) return { found: 0, dialogs: [] };
                     try {
+                        if (allowedChatIdsInput) {
+                            this._allowedChatIdsFilter = window.SolarisKHQREngine.parseNormalizedChatIdList(allowedChatIdsInput);
+                        }
+                        const activeWhitelist = this._allowedChatIdsFilter || [];
                         const dialogs = await this.client.getDialogs({ limit: 60 });
                         let foundCount = 0;
                         const dialogSummaries = [];
@@ -5023,6 +5065,13 @@
                             const chatId = String(d.id || '');
                             const title = d.title || d.name || 'Chat';
                             dialogSummaries.push({ chatId, title, isGroup: d.isGroup || d.isChannel });
+
+                            // STRICT WHITELIST: If branch PayWay Chat IDs are configured, ONLY scan those whitelisted groups!
+                            if (activeWhitelist.length > 0) {
+                                if (!window.SolarisKHQREngine.doesChatIdMatchFilter(chatId, activeWhitelist, true)) {
+                                    continue;
+                                }
+                            }
 
                             if (d.isGroup || d.isChannel || title.toLowerCase().includes('khqr') || title.toLowerCase().includes('payway') || title.toLowerCase().includes('aba')) {
                                 const msgs = await this.client.getMessages(d.entity, { limit: 15 });
@@ -25187,6 +25236,7 @@ GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json`}</pre>
                 const [abaCurrencyFilter, setAbaCurrencyFilter] = useState('ALL'); // 'ALL' | 'KHR' | 'USD'
                 const [isDeletingAbaRange, setIsDeletingAbaRange] = useState(false);
                 const [deleteAbaConfirmModal, setDeleteAbaConfirmModal] = useState(null);
+                const [isPurgingGhostChatIds, setIsPurgingGhostChatIds] = useState(false);
 
                 // STRICT 1-USER-1-SHIFT GUARD: Find if the logged-in user already has an Open shift anywhere
                 const myExistingOpenShift = useMemo(() => {
@@ -26269,7 +26319,9 @@ GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json`}</pre>
                         ? null
                         : activeShiftForLedger;
 
-                    const customWindow = !effectiveShift ? { startMs, endMs } : null;
+                    const customWindow = !effectiveShift
+                        ? { startMs, endMs, allShops: shops }
+                        : { startMs: Number(effectiveShift.openedAt || startMs), endMs: Number(effectiveShift.closedAt || endMs), allShops: shops };
 
                     const sourceOrders = dateFilter === 'today' ? orders : [...orders, ...historicalOrders];
                     const targetShop = posShopId === 'All' ? null : activeLedgerShopObj;
@@ -26386,6 +26438,151 @@ GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json`}</pre>
                     }
 
                     return { startMs, endMs, rangeLabel };
+                };
+
+                // 1-Click Purge Ghost Chat IDs:
+                // Synchronizes `shops/{shopId}.khqrConfig.paywayChatId` with `payway_secrets/{shopId}` and purges any
+                // payment records in `aba_payments`, `system_settings/aba_live_feed`, and `localStorage` whose `chatId`
+                // does not match any active branch's configured `paywayChatId`.
+                const handlePurgeGhostChatIds = async () => {
+                    if (isPurgingGhostChatIds) return;
+                    setIsPurgingGhostChatIds(true);
+                    try {
+                        const { collection, getDocs, doc, getDoc, setDoc, updateDoc, writeBatch } = window.FirebaseApp;
+                        const database = safeDB();
+
+                        // 1. Collect all legitimate whitelisted Chat IDs from active branches & sync `payway_secrets/{shopId}` backup paths
+                        const validShopIds = new Set((shops || []).map(s => s.id));
+                        const whitelistedRaw = [];
+
+                        for (const shop of (shops || [])) {
+                            const primaryChatId = String(shop?.khqrConfig?.paywayChatId || '').trim();
+                            if (primaryChatId) {
+                                whitelistedRaw.push(primaryChatId);
+                            }
+                            // Ensure `payway_secrets/{shopId}.paywayChatId` and `khqrConfigBackup.paywayChatId` match `shops/{shopId}.khqrConfig.paywayChatId`
+                            try {
+                                const secRef = doc(database, 'payway_secrets', shop.id);
+                                const secSnap = await getDoc(secRef);
+                                if (secSnap.exists()) {
+                                    const secData = secSnap.data() || {};
+                                    const secChatId = String(secData.paywayChatId || '').trim();
+                                    const backupChatId = String(secData.khqrConfigBackup?.paywayChatId || '').trim();
+                                    if (secChatId !== primaryChatId || backupChatId !== primaryChatId) {
+                                        await setDoc(secRef, {
+                                            paywayChatId: primaryChatId,
+                                            khqrConfigBackup: {
+                                                ...(secData.khqrConfigBackup || shop.khqrConfig || {}),
+                                                paywayChatId: primaryChatId
+                                            },
+                                            updatedAt: Date.now()
+                                        }, { merge: true });
+                                    }
+                                }
+                            } catch (syncErr) {
+                                console.warn('payway_secrets sync warning:', syncErr);
+                            }
+                        }
+
+                        // Remove any orphaned `payway_secrets` docs belonging to deleted branches
+                        try {
+                            const allSecSnap = await getDocs(collection(database, 'payway_secrets'));
+                            for (const secDoc of allSecSnap.docs) {
+                                if (!validShopIds.has(secDoc.id)) {
+                                    await setDoc(secDoc.ref, { paywayChatId: '', khqrConfigBackup: { paywayChatId: '' } }, { merge: true }).catch(() => {});
+                                }
+                            }
+                        } catch (e) {}
+
+                        const allowedNormalizedList = window.SolarisKHQREngine.parseNormalizedChatIdList(whitelistedRaw.join(','));
+                        if (window.SolarisBrowserMTProto) {
+                            window.SolarisBrowserMTProto._allowedChatIdsFilter = allowedNormalizedList;
+                        }
+
+                        const isGhostChatId = (rawChatId) => {
+                            if (allowedNormalizedList.length === 0) return false;
+                            return !window.SolarisKHQREngine.doesChatIdMatchFilter(rawChatId, allowedNormalizedList, true);
+                        };
+
+                        const purgedTrxIds = new Set();
+
+                        // 2. Scan & delete ghost records from Firestore `aba_payments`
+                        try {
+                            const colSnap = await getDocs(collection(database, 'aba_payments'));
+                            const ghostDocRefs = [];
+                            colSnap.forEach(docSnap => {
+                                const d = docSnap.data() || {};
+                                const trxId = String(d.trxId || docSnap.id).trim();
+                                if (isGhostChatId(d.chatId)) {
+                                    purgedTrxIds.add(trxId);
+                                    ghostDocRefs.push(docSnap.ref);
+                                }
+                            });
+
+                            for (let i = 0; i < ghostDocRefs.length; i += 400) {
+                                const chunk = ghostDocRefs.slice(i, i + 400);
+                                const batch = writeBatch(database);
+                                chunk.forEach(ref => batch.delete(ref));
+                                await batch.commit();
+                            }
+                        } catch (colErr) {
+                            console.warn('aba_payments ghost purge warning:', colErr);
+                        }
+
+                        // 3. Clean ghost entries from `system_settings/aba_live_feed`
+                        try {
+                            const feedRef = doc(database, 'system_settings', 'aba_live_feed');
+                            const feedSnap = await getDoc(feedRef);
+                            if (feedSnap.exists() && feedSnap.data()?.payments) {
+                                const paymentsObj = { ...feedSnap.data().payments };
+                                let changed = false;
+                                Object.keys(paymentsObj).forEach(key => {
+                                    const item = paymentsObj[key];
+                                    const trxId = String(item?.trxId || key).trim();
+                                    if (purgedTrxIds.has(trxId) || isGhostChatId(item?.chatId)) {
+                                        purgedTrxIds.add(trxId);
+                                        delete paymentsObj[key];
+                                        changed = true;
+                                    }
+                                });
+                                if (changed) {
+                                    await setDoc(feedRef, { payments: paymentsObj, updatedAt: Date.now() }, { merge: true });
+                                }
+                            }
+                        } catch (feedErr) {
+                            console.warn('aba_live_feed ghost purge warning:', feedErr);
+                        }
+
+                        // 4. Purge ghost records from In-Memory Verifier, localStorage (`solaris_aba_payments_cache_v1`), and React State
+                        if (window.SolarisPayWayVerifier?.inMemoryAbaPayments) {
+                            window.SolarisPayWayVerifier.inMemoryAbaPayments.forEach((entry, trxId) => {
+                                const entryChatId = entry?.chatId || entry?.parsedAba?.chatId || '';
+                                if (purgedTrxIds.has(trxId) || isGhostChatId(entryChatId)) {
+                                    purgedTrxIds.add(trxId);
+                                    window.SolarisPayWayVerifier.inMemoryAbaPayments.delete(trxId);
+                                }
+                            });
+                            window.SolarisPayWayVerifier.saveLocalAbaCache?.();
+                        }
+
+                        setAbaLedgerMessages(prev => prev.filter(entry => {
+                            const id = String(entry?.parsedAba?.trxId || entry?.updateId || '').trim();
+                            const cId = entry?.chatId || entry?.parsedAba?.chatId || '';
+                            return !purgedTrxIds.has(id) && !isGhostChatId(cId);
+                        }));
+
+                        setPosSuccessToast(
+                            purgedTrxIds.size > 0
+                                ? `🧹 Purged ${purgedTrxIds.size} ghost Chat ID record(s) & synced branch paywayChatId paths!`
+                                : `✅ Verified! All Chat IDs match your configured branch paywayChatId (${allowedNormalizedList.map(id => '-' + id).join(', ') || 'None'}).`
+                        );
+                        setTimeout(() => setPosSuccessToast(''), 4500);
+                    } catch (err) {
+                        setPosError('Failed to purge ghost Chat IDs: ' + err.message);
+                        setTimeout(() => setPosError(''), 4500);
+                    } finally {
+                        setIsPurgingGhostChatIds(false);
+                    }
                 };
 
                 const handleOpenDeleteAbaRangeModal = () => {
@@ -28454,6 +28651,16 @@ GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json`}</pre>
                                             >
                                                 <i className={`fa-solid ${isSyncingAbaLedger ? 'fa-spinner fa-spin' : 'fa-rotate'}`}></i>
                                                 <span>{isSyncingAbaLedger ? 'Syncing TG...' : 'Sync Telegram Now'}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={isPurgingGhostChatIds}
+                                                onClick={handlePurgeGhostChatIds}
+                                                className="bg-amber-500 hover:bg-amber-600 text-stone-950 px-3.5 py-2 rounded-xl text-xs font-black shadow-sm transition flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
+                                                title="Sync shops/{shopId}.khqrConfig.paywayChatId with payway_secrets and purge any unrecognised Ghost Chat IDs from Firestore & cache"
+                                            >
+                                                <i className={`fa-solid ${isPurgingGhostChatIds ? 'fa-spinner fa-spin' : 'fa-broom'}`}></i>
+                                                <span>{isPurgingGhostChatIds ? 'Purging...' : 'Purge Ghost Chat IDs'}</span>
                                             </button>
                                             <button
                                                 type="button"
